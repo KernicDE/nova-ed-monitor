@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # NOVA — Navigation, Operations, and Vessel Assistance
 # Portable launcher — all data lives next to this script.
-# Usage: ./nova.sh [--uninstall]
+# Usage: ./nova.sh [--uninstall] [--self-update]
 
 set -euo pipefail
 
@@ -58,8 +58,6 @@ detect_pm() {
 }
 
 _PM=$(detect_pm)
-
-# ── Parse args ────────────────────────────────────────────────────────────────
 
 SELF_UPDATE=1
 for arg in "$@"; do
@@ -125,7 +123,7 @@ fi
 # ── Find Python 3.11+ ─────────────────────────────────────────────────────────
 
 find_python() {
-    for cmd in python3 python python3.14 python3.13 python3.12 python3.11; do
+    for cmd in python3 python python3.15 python3.14 python3.13 python3.12 python3.11; do
         if command -v "$cmd" &>/dev/null 2>&1; then
             ok=$("$cmd" -c "import sys; print(sys.version_info >= (3,11))" 2>/dev/null || echo "False")
             if [ "$ok" = "True" ]; then
@@ -170,6 +168,20 @@ fi
 
 success "Python: $($PYTHON --version)"
 
+# ── pygame vs. pygame-ce ──────────────────────────────────────────────────────
+# Classic pygame (2.6.x) has no wheels for Python 3.14+ and does not even
+# compile against 3.15 (removed C-API functions). pygame-ce is a drop-in
+# replacement (same `import pygame`) and ships wheels for 3.10 – 3.15.
+# For Python >= 3.14 we therefore install pygame-ce instead.
+
+PY_MINOR=$($PYTHON -c "import sys; print(sys.version_info.minor)" 2>/dev/null || echo 0)
+USE_PYGAME_CE=0
+if [ "${PY_MINOR:-0}" -ge 14 ]; then
+    USE_PYGAME_CE=1
+    info "Python 3.$PY_MINOR detected — using pygame-ce instead of pygame."
+    echo ""
+fi
+
 # ── Ensure SDL2 build dependencies (needed if pygame must compile from source) ─
 
 ensure_build_deps() {
@@ -210,36 +222,78 @@ exit(0 if os.path.exists(h) else 1)
     esac
 }
 
-ensure_build_deps
-
-# ── Warn about very new Python versions (no pygame wheels yet) ────────────────
-
-PY_MINOR=$($PYTHON -c "import sys; print(sys.version_info.minor)" 2>/dev/null || echo 0)
-if [ "${PY_MINOR:-0}" -ge 14 ]; then
-    warn "Python 3.$PY_MINOR detected — pygame may not have a pre-built wheel yet."
-    warn "If installation fails, use Python 3.11–3.13 or install SDL2 build deps."
-    echo ""
+# pygame-ce ships pre-built wheels for 3.15 (manylinux x86_64/aarch64, macOS,
+# Windows), so build dependencies are not needed on that path.
+if [ "$USE_PYGAME_CE" -eq 0 ]; then
+    ensure_build_deps
 fi
 
 # ── Bootstrap: create portable layout + install NOVA on first run ─────────────
+
+# Install NOVA with pygame-ce in place of pygame.
+# NOVA declares a dependency on "pygame"; pip would pull that in (and try to
+# compile it, which fails on 3.15). So: install pygame-ce first, install NOVA
+# with --no-deps, then install NOVA's remaining dependencies except pygame.
+_install_nova_ce() {
+    local _url="$1"; shift
+    local _reqs=() _line _out
+
+    # pygame and pygame-ce both provide the `pygame` module — never keep both.
+    "$VENV_PIP" uninstall -y pygame &>/dev/null || true
+    "$VENV_PIP" install --quiet --upgrade pygame-ce || return 1
+    "$VENV_PIP" install --no-deps ${1+"$@"} "$_url" || return 1
+
+    _out=$("$VENV_PYTHON" -c '
+import re
+from importlib.metadata import requires
+for r in requires("nova-ed-monitor") or []:
+    if re.search(r"extra\s*==", r):
+        continue
+    if re.match(r"^\s*pygame(\s|$|[<>=!~;\[(])", r, re.I):
+        continue
+    print(r)
+') || return 1
+
+    while IFS= read -r _line; do
+        [ -n "$_line" ] && _reqs+=("$_line")
+    done <<< "$_out"
+
+    if [ "${#_reqs[@]}" -gt 0 ]; then
+        "$VENV_PIP" install "${_reqs[@]}" || return 1
+    fi
+}
 
 _install_nova() {
     local _url="$1"
     local _upgrade="${2:-}"
     local _args=()
     [ -n "$_upgrade" ] && _args+=(--upgrade)
-    if ! "$VENV_PIP" install "${_args[@]}" "$_url" 2>&1; then
+
+    local _ok=0
+    if [ "$USE_PYGAME_CE" -eq 1 ]; then
+        _install_nova_ce "$_url" ${_args[@]+"${_args[@]}"} 2>&1 && _ok=1
+    else
+        "$VENV_PIP" install ${_args[@]+"${_args[@]}"} "$_url" 2>&1 && _ok=1
+    fi
+
+    if [ "$_ok" -ne 1 ]; then
         error ""
         error "NOVA installation failed."
         error ""
-        error "The most common cause is that 'pygame' has no pre-built wheel"
-        error "for this Python version and must be compiled from source."
+        if [ "$USE_PYGAME_CE" -eq 1 ]; then
+            error "Installing pygame-ce or one of NOVA's other dependencies failed."
+            error "Check the pip output above. If pygame-ce had to be compiled from"
+            error "source, install the build dependencies manually:"
+        else
+            error "The most common cause is that 'pygame' has no pre-built wheel"
+            error "for this Python version and must be compiled from source."
+        fi
         if [ "$_PM" = "rpm-ostree" ]; then
             error ""
             error "Fedora Atomic / Bazzite blocks automatic devel packages."
             error "You have two options:"
             error ""
-            error "  1) Use Python 3.11–3.13 (pre-built pygame wheels exist)."
+            error "  1) Use a Python version with pre-built pygame / pygame-ce wheels."
             error "  2) Install build deps manually, then reboot:"
             error "     sudo rpm-ostree install SDL2-devel freetype-devel python3-devel"
             error "     reboot"
@@ -267,7 +321,7 @@ if [ ! -d "$VENV_DIR" ]; then
 else
     # ── Auto-update NOVA package ──────────────────────────────────────────────
     installed_ver=$("$VENV_PIP" show "$NOVA_PKG" 2>/dev/null \
-        | grep '^Version:' | awk '{print $2}')
+        | grep '^Version:' | awk '{print $2}' || true)
 
     latest_ver=""
     if command -v curl &>/dev/null; then
@@ -282,7 +336,14 @@ except Exception:
 " 2>/dev/null || true)
     fi
 
-    if [ -n "$latest_ver" ] && [ "$installed_ver" != "$latest_ver" ]; then
+    if [ -z "$installed_ver" ]; then
+        # Venv exists but NOVA is missing (e.g. an earlier install attempt failed)
+        info "NOVA is not installed in the existing venv — installing..."
+        "$VENV_PIP" install --quiet --upgrade pip 2>/dev/null || true
+        _install_nova "$NOVA_URL" || exit 1
+        success "NOVA installed successfully!"
+        echo ""
+    elif [ -n "$latest_ver" ] && [ "$installed_ver" != "$latest_ver" ]; then
         info "Update available: $installed_ver → $latest_ver — updating..."
         "$VENV_PIP" install --quiet --upgrade pip 2>/dev/null || true
         _install_nova "$NOVA_URL" "--upgrade" || exit 1
